@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acme/api 中的限流机制详解</title>
+<style>
+  :root {
+    --ivory:   #FAF9F5;
+    --slate:   #141413;
+    --clay:    #D97757;
+    --oat:     #E3DACC;
+    --olive:   #788C5D;
+    --gray-150:#F0EEE6;
+    --gray-300:#D1CFC5;
+    --gray-500:#87867F;
+    --gray-700:#3D3D3A;
+    --serif: ui-serif, Georgia, "Times New Roman", serif;
+    --sans:  system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono:  ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--ivory);
+    color: var(--gray-700);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    padding: 56px 24px 120px;
+  }
+  .page {
+    max-width: 1100px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: 48px;
+  }
+  @media (max-width: 920px) { .page { grid-template-columns: 1fr; } nav { display: none; } }
+
+  /* ── nav ──────────────────────────────── */
+  nav {
+    position: sticky;
+    top: 32px;
+    align-self: start;
+    font-size: 13px;
+  }
+  nav .label {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--gray-500);
+    margin-bottom: 12px;
+  }
+  nav a {
+    display: block;
+    padding: 5px 0 5px 12px;
+    border-left: 2px solid var(--gray-300);
+    color: var(--gray-700);
+    text-decoration: none;
+  }
+  nav a:hover { color: var(--slate); border-color: var(--slate); }
+  nav a.l2 { padding-left: 24px; font-size: 12.5px; color: var(--gray-500); }
+  nav .files {
+    margin-top: 28px;
+    border-top: 1px solid var(--gray-300);
+    padding-top: 16px;
+  }
+  nav .files code {
+    display: block;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--gray-500);
+    padding: 3px 0;
+  }
+
+  /* ── header ───────────────────────────── */
+  header { margin-bottom: 12px; }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--gray-500);
+    margin-bottom: 10px;
+  }
+  h1 {
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: 32px;
+    color: var(--slate);
+    letter-spacing: -0.01em;
+    margin-bottom: 14px;
+  }
+  .tldr {
+    border: 1.5px solid var(--gray-300);
+    border-left: 3px solid var(--clay);
+    border-radius: 10px;
+    background: #fff;
+    padding: 16px 18px;
+    margin-bottom: 8px;
+  }
+  .tldr b { color: var(--slate); }
+
+  h2 {
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: 22px;
+    color: var(--slate);
+    margin: 40px 0 14px;
+    scroll-margin-top: 24px;
+  }
+  p { margin-bottom: 12px; max-width: 680px; }
+  code { font-family: var(--mono); font-size: 13px; }
+
+  /* ── collapsible ─────────────────────── */
+  details {
+    border: 1.5px solid var(--gray-300);
+    border-radius: 10px;
+    background: #fff;
+    margin: 14px 0;
+    overflow: hidden;
+  }
+  summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 14px 16px;
+    font-family: var(--serif);
+    font-size: 16px;
+    color: var(--slate);
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::before {
+    content: "▸";
+    color: var(--clay);
+    font-family: var(--sans);
+    font-size: 12px;
+    transition: transform 120ms;
+  }
+  details[open] summary::before { transform: rotate(90deg); }
+  summary .where {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--gray-500);
+    margin-left: auto;
+  }
+  details .body { padding: 0 16px 16px; }
+  details .body p { font-size: 14px; }
+
+  /* ── tabs ─────────────────────────────── */
+  .tabs {
+    border: 1.5px solid var(--gray-300);
+    border-radius: 10px;
+    background: #fff;
+    margin: 16px 0 8px;
+    overflow: hidden;
+  }
+  .tabbar {
+    display: flex;
+    border-bottom: 1px solid var(--gray-300);
+    background: var(--gray-150);
+  }
+  .tabbar button {
+    appearance: none;
+    border: none;
+    background: none;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--gray-500);
+    padding: 10px 16px;
+    cursor: pointer;
+    border-right: 1px solid var(--gray-300);
+  }
+  .tabbar button.on {
+    background: #fff;
+    color: var(--slate);
+    border-bottom: 2px solid var(--clay);
+    margin-bottom: -1px;
+  }
+  .tabs pre {
+    display: none;
+    margin: 0;
+    padding: 16px 18px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--slate);
+    overflow-x: auto;
+  }
+  .tabs pre.on { display: block; }
+  .hl { color: var(--clay); }
+  .cm { color: var(--gray-500); }
+
+  /* ── callout ──────────────────────────── */
+  .callout {
+    display: flex;
+    gap: 12px;
+    border: 1.5px solid var(--oat);
+    background: rgba(227,218,204,0.35);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin: 18px 0;
+    font-size: 14px;
+  }
+  .callout .ico { color: var(--clay); font-weight: 600; }
+
+  /* ── faq ──────────────────────────────── */
+  dl.faq { margin-top: 8px; }
+  dl.faq dt {
+    font-family: var(--serif);
+    font-size: 16px;
+    color: var(--slate);
+    margin-top: 18px;
+  }
+  dl.faq dd { font-size: 14px; margin: 4px 0 0; max-width: 640px; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- ── side nav ── -->
+  <nav>
+    <div class="label">本页目录</div>
+    <a href="#tldr">TL;DR</a>
+    <a href="#path">请求路径</a>
+    <a href="#path" class="l2">1. 识别调用方</a>
+    <a href="#path" class="l2">2. 查找 bucket</a>
+    <a href="#path" class="l2">3. 消耗</a>
+    <a href="#path" class="l2">4. 拒绝</a>
+    <a href="#config">配置路由</a>
+    <a href="#gotchas">注意事项</a>
+    <a href="#faq">常见问题</a>
+    <div class="files">
+      <div class="label">读取的文件</div>
+      <code>middleware/ratelimit.ts</code>
+      <code>lib/tokenBucket.ts</code>
+      <code>config/limits.yaml</code>
+      <code>routes/*.ts</code>
+    </div>
+  </nav>
+
+  <!-- ── main ── -->
+  <main>
+    <header>
+      <div class="eyebrow">研究与学习 · 功能概述</div>
+      <h1><code>acme/api</code> 中的限流机制详解</h1>
+      <div class="tldr" id="tldr">
+        <b>TL;DR</b> — 每个请求都会经过 <code>rateLimit()</code> 中间件，它把调用方解析为一个 <em>bucket key</em>，从 Redis 取出令牌桶，然后要么消耗一个令牌，要么返回 <code>429</code>。限流规则在 <code>config/limits.yaml</code> 中按路由声明；没有配置的路由继承 <code>default</code> 级别（每个 API key 100 req/min）。
+      </div>
+    </header>
+
+    <h2 id="path">请求路径，逐步解析</h2>
+    <p>展开每一步看它跑了什么、在哪里。整个路径约 40 行代码，给每个请求增加约 0.4&nbsp;ms 的 p50 延迟。</p>
+
+    <details open>
+      <summary>1 · 识别调用方 <span class="where">middleware/ratelimit.ts:21</span></summary>
+      <div class="body">
+        <p>中间件先把请求归约为一个 <code>bucketKey</code>：如果有 <code>Authorization</code> 头就用 API key，否则用客户端 IP（通过 <code>x-forwarded-for</code> 链，只信任我们自己的 LB）。匿名 IP 流量的默认级别低很多。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>2 · 查找 bucket <span class="where">lib/tokenBucket.ts:9</span></summary>
+      <div class="body">
+        <p>路由名 + bucket key 映射到一个 Redis hash（<code>rl:{route}:{key}</code>），存储 <code>tokens</code> 和 <code>updatedAt</code>。key 不存在时会懒创建，初始就是满容量，没有预热过程。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>3 · 补充并消耗 <span class="where">lib/tokenBucket.ts:31</span></summary>
+      <div class="body">
+        <p>根据经过时间计算补充量（<code>rate × Δt</code>，上限为 <code>burst</code>），然后扣减一个令牌。整个读-改-写操作作为单个 Lua 脚本执行，避免并发请求重复扣减。</p>
+      </div>
+    </details>
+
+    <details>
+      <summary>4 · 没令牌就拒绝 <span class="where">middleware/ratelimit.ts:48</span></summary>
+      <div class="body">
+        <p>如果脚本返回 <code>tokens &lt; 0</code>，中间件直接返回 <code>429 Too Many Requests</code>，并将 <code>Retry-After</code> 设为下一个令牌补充所需的秒数。成功响应始终携带 <code>X-RateLimit-Remaining</code>。</p>
+      </div>
+    </details>
+
+    <h2 id="config">为你的路由配置限流</h2>
+    <p>不需要动中间件。在 <code>config/limits.yaml</code> 里按路由名加一条配置，可选地给路由打个标记让中间件能找到它。</p>
+
+    <div class="tabs" data-tabs>
+      <div class="tabbar">
+        <button class="on" data-t="0">limits.yaml</button>
+        <button data-t="1">route.ts</button>
+        <button data-t="2">client response</button>
+      </div>
+<pre class="on"><span class="cm"># config/limits.yaml</span>
+default:
+  rate: 100/min
+  burst: 120
+
+<span class="hl">search.query</span>:
+  rate: 20/min
+  burst: 40
+  key: api_key        <span class="cm"># or: ip</span></pre>
+<pre><span class="cm">// routes/search.ts</span>
+router.post(
+  "/search",
+  <span class="hl">rateLimit("search.query")</span>,
+  handler,
+);</pre>
+<pre>HTTP/1.1 429 Too Many Requests
+Retry-After: 17
+X-RateLimit-Limit: 20
+X-RateLimit-Remaining: 0
+
+{ "error": "rate_limited", "retry_after": 17 }</pre>
+    </div>
+
+    <div class="callout">
+      <span class="ico">★</span>
+      <div>如果只需要默认级别，连 YAML 配置都不用加，直接用不带参数的 <code>rateLimit()</code> 包装 handler 就行。路由名会从路径自动推断。</div>
+    </div>
+
+    <h2 id="gotchas">值得了解的注意事项</h2>
+    <ul style="padding-left:20px; max-width:680px;">
+      <li style="margin-bottom:8px;"><b>开发环境限流是进程级的。</b>没有设置 <code>REDIS_URL</code> 时，Redis 客户端会回退到内存 map，本地测试不会反映真实集群行为。</li>
+      <li style="margin-bottom:8px;"><b>Burst ≠ rate。</b><code>burst</code> 是桶容量，一个空闲了一分钟的调用方可以瞄间发出 <code>burst</code> 个请求，即使 <code>rate</code> 很低。</li>
+      <li><b>流式响应只计一次。</b>令牌在请求开始时消耗，一个 30 秒的 SSE 流仍然只花一个令牌。</li>
+    </ul>
+
+    <h2 id="faq">FAQ</h2>
+    <dl class="faq">
+      <dt>如何豁免内部流量？</dt>
+      <dd>调用方设置 <code>x-acme-internal: 1</code>，中间件会校验 mTLS 对端名称并跳过整个令牌桶。</dd>
+
+      <dt>在哪里看谁被限流了？</dt>
+      <dd>每个 <code>429</code> 都会发出一个 <code>ratelimit.rejected</code> 指标，按路由和 key 类型打标签。在 Grafana 的 <em>API → Health</em> 面板里可以看。</dd>
+
+      <dt>能给单个用户更高的限额吗？</dt>
+      <dd>可以，在 YAML 的 <code>overrides:</code> 里加上他们的 API key。override 修改后自动重载，不需要重新部署。</dd>
+    </dl>
+  </main>
+
+</div>
+
+<script>
+document.querySelectorAll("[data-tabs]").forEach(box => {
+  const btns = box.querySelectorAll("button");
+  const panes = box.querySelectorAll("pre");
+  btns.forEach(b => b.addEventListener("click", () => {
+    btns.forEach(x => x.classList.remove("on"));
+    panes.forEach(x => x.classList.remove("on"));
+    b.classList.add("on");
+    panes[+b.dataset.t].classList.add("on");
+  }));
+});
+</script>
+</body>
+</html>
